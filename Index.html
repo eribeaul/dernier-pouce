@@ -1,0 +1,178 @@
+index.html<!DOCTYPE html>
+<html lang="fr">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, user-scalable=no">
+<title>Le Dernier Pouce</title>
+<style>
+  html, body { margin:0; padding:0; height:100%; background:#0b0a12; overflow:hidden; touch-action:none; font-family:-apple-system, Roboto, sans-serif; color:#fff; user-select:none; -webkit-user-select:none; }
+  canvas { display:block; width:100vw; height:100vh; }
+  #ui { position:fixed; top:10px; left:0; right:0; text-align:center; pointer-events:none; }
+  #score { font-size:28px; font-weight:700; }
+  #msg { position:fixed; inset:0; display:flex; flex-direction:column; align-items:center; justify-content:center; text-align:center; padding:24px; background:rgba(11,10,18,0.88); }
+  #msg h1 { font-size:34px; margin:0 0 12px; color:#ffb347; }
+  #msg p { font-size:17px; max-width:320px; line-height:1.4; opacity:0.9; }
+  button { margin-top:18px; padding:14px 28px; font-size:18px; border:none; border-radius:30px; background:#ff7a1a; color:#fff; font-weight:700; }
+  .hide { display:none !important; }
+</style>
+</head>
+<body>
+<canvas id="c"></canvas>
+<div id="ui"><div id="score">0</div></div>
+<div id="msg">
+  <h1>Le Dernier Pouce</h1>
+  <p id="txt">Garde ton doigt sur l'écran pour nourrir la flamme. Incline le téléphone pour la guider. Souffle doucement dans le micro pour la pousser. Trop fort, et elle s'éteint.</p>
+  <button id="go">Jouer</button>
+</div>
+
+<script>
+const cv = document.getElementById('c');
+const ctx = cv.getContext('2d');
+const msg = document.getElementById('msg');
+const txt = document.getElementById('txt');
+const scoreEl = document.getElementById('score');
+let W, H;
+function resize(){ W = cv.width = innerWidth; H = cv.height = innerHeight; }
+addEventListener('resize', resize); resize();
+
+let running = false, touching = false;
+let tilt = 0;
+let blow = 0;
+let score = 0, best = Number(localStorage.getItem('dp_best') || 0);
+let flame, winds, particles, t0;
+
+let analyser, micData;
+async function initMic(){
+  try {
+    const stream = await navigator.mediaDevices.getUserMedia({ audio:true });
+    const ac = new (window.AudioContext || window.webkitAudioContext)();
+    const src = ac.createMediaStreamSource(stream);
+    analyser = ac.createAnalyser();
+    analyser.fftSize = 512;
+    micData = new Uint8Array(analyser.fftSize);
+    src.connect(analyser);
+  } catch(e){ analyser = null; }
+}
+function readBlow(){
+  if(!analyser) return 0;
+  analyser.getByteTimeDomainData(micData);
+  let sum = 0;
+  for(let i=0;i<micData.length;i++){ const v = (micData[i]-128)/128; sum += v*v; }
+  return Math.min(1, Math.sqrt(sum/micData.length) * 5);
+}
+
+async function initTilt(){
+  try {
+    if (typeof DeviceOrientationEvent !== 'undefined' && typeof DeviceOrientationEvent.requestPermission === 'function') {
+      await DeviceOrientationEvent.requestPermission();
+    }
+  } catch(e){}
+  addEventListener('deviceorientation', e => {
+    if (e.gamma == null) return;
+    tilt = Math.max(-1, Math.min(1, e.gamma / 30));
+  });
+}
+addEventListener('touchmove', e => {
+  if (!running) return;
+  const x = e.touches[0].clientX;
+  if (Math.abs(tilt) < 0.05) tilt = ((x / W) - 0.5) * 2;
+}, {passive:true});
+
+addEventListener('touchstart', () => { touching = true; });
+addEventListener('touchend',   () => { touching = false; });
+addEventListener('mousedown',  () => { touching = true; });
+addEventListener('mouseup',    () => { touching = false; });
+
+function reset(){
+  flame = { x: W/2, y: H*0.75, size: 18, heat: 1 };
+  winds = []; particles = []; score = 0; t0 = performance.now();
+  for(let i=0;i<4;i++) spawnWind(-i*200);
+}
+function spawnWind(yOffset=0){
+  const gap = 110 + Math.random()*60;
+  const gx = 40 + Math.random()*(W-80-gap);
+  winds.push({ y: -40 + yOffset, gx, gap, strength: (Math.random()<0.5?-1:1) * (0.6+Math.random()*0.8) });
+}
+
+function die(reason){
+  running = false;
+  if (score > best){ best = score; localStorage.setItem('dp_best', best); }
+  txt.textContent = reason + ' Score : ' + score + ' | Record : ' + best;
+  document.querySelector('#msg h1').textContent = 'Flamme éteinte';
+  document.getElementById('go').textContent = 'Rallumer';
+  msg.classList.remove('hide');
+}
+let last = 0;
+function loop(ts){
+  const dt = Math.min(0.05, (ts-last)/1000 || 0.016); last = ts;
+  if (running){
+    const elapsed = (ts - t0)/1000;
+    const speed = 90 + elapsed*6;
+
+    blow = readBlow();
+
+    if (touching) flame.size += 7*dt; else flame.size -= 14*dt;
+    flame.size = Math.min(flame.size, 42);
+    if (flame.size < 6) return die('Tu as lâché ton doigt trop longtemps.');
+
+    const wobble = (flame.size-18)/24;
+    flame.x += tilt * 260 * dt;
+    flame.x += Math.sin(ts/150) * wobble * 60 * dt;
+
+    if (blow > 0.85) return die('Tu as soufflé trop fort !');
+    if (blow > 0.12) flame.y -= blow * 120 * dt;
+    flame.y += 30 * dt;
+    flame.y = Math.max(H*0.25, Math.min(H*0.85, flame.y));
+    flame.x = Math.max(10, Math.min(W-10, flame.x));
+
+    for (const w of winds){
+      w.y += speed*dt;
+      const inBand = flame.y > w.y-14 && flame.y < w.y+14;
+      if (inBand){
+        const inGap = flame.x > w.gx && flame.x < w.gx + w.gap;
+        if (!inGap){ flame.size -= 30*dt; flame.x += w.strength*200*dt; }
+      }
+    }
+    if (winds.length && winds[0].y > H+40){ winds.shift(); score++; scoreEl.textContent = score; spawnWind(); }
+    while (winds.length < 5) spawnWind(winds[winds.length-1].y - 200);
+
+    for(let i=0;i<2;i++) particles.push({ x:flame.x+(Math.random()-0.5)*flame.size, y:flame.y, vx:(Math.random()-0.5)*30, vy:-40-Math.random()*60, life:1 });
+    particles.forEach(p => { p.x+=p.vx*dt; p.y+=p.vy*dt; p.life-=dt*1.4; });
+    particles = particles.filter(p => p.life>0);
+  }
+  draw();
+  requestAnimationFrame(loop);
+}
+
+function draw(){
+  ctx.fillStyle = '#0b0a12'; ctx.fillRect(0,0,W,H);
+  if (!flame) return;
+  for (const w of winds){
+    ctx.fillStyle = 'rgba(120,160,255,0.35)';
+    ctx.fillRect(0, w.y-8, w.gx, 16);
+    ctx.fillRect(w.gx+w.gap, w.y-8, W-(w.gx+w.gap), 16);
+  }
+  for (const p of particles){
+    ctx.fillStyle = 'rgba(255,190,80,' + p.life + ')';
+    ctx.beginPath(); ctx.arc(p.x,p.y,2.5*p.life,0,7); ctx.fill();
+  }
+  const g = ctx.createRadialGradient(flame.x,flame.y,2,flame.x,flame.y,flame.size*1.8);
+  g.addColorStop(0,'#fff6c8'); g.addColorStop(0.35,'#ffb347'); g.addColorStop(1,'rgba(255,90,0,0)');
+  ctx.fillStyle = g;
+  ctx.beginPath(); ctx.arc(flame.x,flame.y,flame.size*1.8,0,7); ctx.fill();
+  ctx.fillStyle = blow>0.7 ? '#ff4d4d' : '#6fe3a5';
+  ctx.fillRect(10, H-16, (W-20)*blow, 6);
+}
+
+document.getElementById('go').addEventListener('click', async () => {
+  await initMic();
+  await initTilt();
+  reset();
+  scoreEl.textContent = 0;
+  msg.classList.add('hide');
+  running = true;
+});
+requestAnimationFrame(loop);
+</script>
+</body>
+</html>
